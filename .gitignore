@@ -1,7 +1,21 @@
+.streamlit/
+.env
 venv/
-.streamlit/secrets.toml
 __pycache__/
+*.pyc
+*.pyo
+*.csv
+*.tar.gz
+.ipynb_checkpoints/
+*.ipynb
+.DS_Store
+
+# Old backup versions
+admin_backup*
+admin_before*
+admin_phase*_backup*
+app_before*
+* copy.py
+*.save
 app.pyo
-inquiries.csv
-ticket_notes.csv
-ticket_updates.csv
+notes.py

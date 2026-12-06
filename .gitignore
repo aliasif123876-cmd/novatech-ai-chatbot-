@@ -2,3 +2,6 @@ venv/
 .streamlit/secrets.toml
 __pycache__/
 app.pyo
+inquiries.csv
+ticket_notes.csv
+ticket_updates.csv

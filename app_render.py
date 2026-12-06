@@ -4,11 +4,22 @@ import os
 import re
 import smtplib
 import ssl
+import logging
+import traceback
 from email.message import EmailMessage
 from datetime import datetime
 from openai import OpenAI
 
 st.set_page_config(page_title="NovaTech Support", page_icon="💻", layout="wide")
+
+
+# Render captures standard output/error in Application Logs.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    force=True,
+)
+logger = logging.getLogger("novatech")
 
 
 def get_setting(environment_name, local_section=None, local_name=None, default=None):
@@ -34,40 +45,72 @@ client = OpenAI(api_key=openai_api_key)
 
 
 def send_inquiry_email(customer_name, customer_email, category, issue, submitted_at):
-    """Send a new-inquiry notification using Render variables or local secrets.toml."""
+    """Send an inquiry notification and log each SMTP stage without exposing credentials."""
+    logger.info("EMAIL FLOW: started for inquiry submitted at %s", submitted_at)
+
     sender = get_setting("SENDER_EMAIL", "email", "sender_email")
     app_password = get_setting("SENDER_APP_PASSWORD", "email", "sender_app_password")
     receiver = get_setting("RECEIVER_EMAIL", "email", "receiver_email")
     smtp_server = get_setting("SMTP_SERVER", "email", "smtp_server", "smtp.gmail.com")
-    smtp_port = int(get_setting("SMTP_PORT", "email", "smtp_port", "587"))
+    smtp_port_value = get_setting("SMTP_PORT", "email", "smtp_port", "587")
 
     if not sender or not app_password or not receiver:
-        raise ValueError(
-            "Email settings are incomplete. Check SENDER_EMAIL, "
-            "SENDER_APP_PASSWORD, and RECEIVER_EMAIL."
-        )
+        missing = [
+            name for name, value in [
+                ("SENDER_EMAIL", sender),
+                ("SENDER_APP_PASSWORD", app_password),
+                ("RECEIVER_EMAIL", receiver),
+            ] if not value
+        ]
+        raise ValueError("Email settings missing: " + ", ".join(missing))
+
+    try:
+        smtp_port = int(smtp_port_value)
+    except (TypeError, ValueError):
+        raise ValueError("SMTP_PORT must be a valid number, normally 587.")
+
+    logger.info(
+        "EMAIL CONFIG: sender configured=%s, receiver configured=%s, SMTP host=%s, port=%s",
+        bool(sender), bool(receiver), smtp_server, smtp_port
+    )
 
     message = EmailMessage()
     message["Subject"] = f"New NovaTech inquiry: {category}"
     message["From"] = sender
     message["To"] = receiver
+    message["Reply-To"] = customer_email
     message.set_content(
-        "A new customer inquiry has been submitted.\\n\\n"
-        f"Date: {submitted_at}\\n"
-        f"Customer: {customer_name}\\n"
-        f"Customer email: {customer_email}\\n"
-        f"Category: {category}\\n\\n"
-        "Issue description:\\n"
-        f"{issue}\\n"
+        "A new customer inquiry has been submitted.\n\n"
+        f"Date: {submitted_at}\n"
+        f"Customer: {customer_name}\n"
+        f"Customer email: {customer_email}\n"
+        f"Category: {category}\n\n"
+        "Issue description:\n"
+        f"{issue}\n"
     )
 
     context = ssl.create_default_context()
-    with smtplib.SMTP(smtp_server, smtp_port, timeout=20) as server:
+    logger.info("EMAIL SMTP: connecting to %s:%s", smtp_server, smtp_port)
+
+    with smtplib.SMTP(smtp_server, smtp_port, timeout=25) as server:
         server.ehlo()
+        logger.info("EMAIL SMTP: server greeting received")
         server.starttls(context=context)
         server.ehlo()
+        logger.info("EMAIL SMTP: TLS connection established")
         server.login(sender, app_password)
-        server.send_message(message)
+        logger.info("EMAIL SMTP: authentication successful")
+        refused = server.send_message(message)
+
+        if refused:
+            # Do not log recipient addresses or message contents.
+            raise RuntimeError(
+                "SMTP server refused one or more recipients. "
+                f"Refusal response: {refused}"
+            )
+
+        logger.info("EMAIL SMTP: server accepted the message for delivery")
+    logger.info("EMAIL FLOW: completed successfully")
 
 
 COMPANY_INFO = """
@@ -184,7 +227,7 @@ with chat_tab:
                     )
                     answer = response.choices[0].message.content or "I'm sorry, I couldn't prepare an answer. Please try again."
                 except Exception as e:
-                    print(f"OPENAI ERROR: {type(e).__name__}: {e}")
+                    logger.exception("OPENAI ERROR: %s: %s", type(e).__name__, e)
                     answer = "I'm sorry, I couldn't process your request right now. Please try again shortly."
                 st.markdown(answer)
         st.session_state.messages.append({"role":"assistant","content":answer})
@@ -205,6 +248,7 @@ with inquiry_tab:
                 st.error("Please enter a valid email address.")
             else:
                 submitted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                logger.info("INQUIRY SUBMIT: form accepted at %s", submitted_at)
                 try:
                     file_exists = os.path.exists("inquiries.csv")
                     with open("inquiries.csv", "a", newline="", encoding="utf-8") as file:
@@ -212,13 +256,17 @@ with inquiry_tab:
                         if not file_exists or os.path.getsize("inquiries.csv") == 0:
                             writer.writerow(["Date","Name","Email","Category","Issue"])
                         writer.writerow([submitted_at, customer_name.strip(), customer_email.strip(), category, issue.strip()])
+                    file.flush()
+                    logger.info("INQUIRY SAVE: CSV write completed")
                 except Exception as e:
-                    print(f"INQUIRY SAVE ERROR: {type(e).__name__}: {e}")
+                    logger.exception("INQUIRY SAVE ERROR: %s", type(e).__name__)
                     st.error("We couldn't save your inquiry. Please try again.")
                 else:
+                    logger.info("INQUIRY SAVE: successful")
                     st.success("Your inquiry has been submitted successfully!")
                     st.info("Your inquiry has been recorded for the support team.")
                     try:
+                        logger.info("EMAIL FLOW: attempting notification now")
                         send_inquiry_email(
                             customer_name.strip(),
                             customer_email.strip(),
@@ -226,9 +274,10 @@ with inquiry_tab:
                             issue.strip(),
                             submitted_at,
                         )
-                        st.success("An email notification has been sent to NovaTech Support.")
+                        logger.info("EMAIL FLOW: notification accepted by SMTP server")
+                        st.success("Email notification was accepted by the mail server.")
                     except Exception as e:
-                        print(f"EMAIL NOTIFICATION ERROR: {type(e).__name__}: {e}")
+                        logger.exception("EMAIL NOTIFICATION ERROR: %s: %s", type(e).__name__, e)
                         st.warning(
                             "Your inquiry was saved, but the email notification could not be sent. "
                             "The support team can still see it in the admin dashboard."

@@ -256,7 +256,7 @@ with inquiry_tab:
                         if not file_exists or os.path.getsize("inquiries.csv") == 0:
                             writer.writerow(["Date","Name","Email","Category","Issue"])
                         writer.writerow([submitted_at, customer_name.strip(), customer_email.strip(), category, issue.strip()])
-                    file.flush()
+
                     logger.info("INQUIRY SAVE: CSV write completed")
                 except Exception as e:
                     logger.exception("INQUIRY SAVE ERROR: %s", type(e).__name__)

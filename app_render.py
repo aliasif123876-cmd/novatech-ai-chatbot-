@@ -2,13 +2,15 @@ import streamlit as st
 import csv
 import os
 import re
-import smtplib
-import ssl
+import json
+import base64
 import logging
-import traceback
-from email.message import EmailMessage
+from email.mime.text import MIMEText
 from datetime import datetime
 from openai import OpenAI
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
 
 st.set_page_config(page_title="NovaTech Support", page_icon="💻", layout="wide")
 
@@ -45,73 +47,79 @@ client = OpenAI(api_key=openai_api_key)
 
 
 def send_inquiry_email(customer_name, customer_email, category, issue, submitted_at):
-    """Send an inquiry notification and log each SMTP stage without exposing credentials."""
+    """Send an inquiry notification through the authorized NovaTech Gmail account."""
     logger.info("EMAIL FLOW: started for inquiry submitted at %s", submitted_at)
 
     sender = get_setting("SENDER_EMAIL", "email", "sender_email")
-    app_password = get_setting("SENDER_APP_PASSWORD", "email", "sender_app_password")
     receiver = get_setting("RECEIVER_EMAIL", "email", "receiver_email")
-    smtp_server = get_setting("SMTP_SERVER", "email", "smtp_server", "smtp.gmail.com")
-    smtp_port_value = get_setting("SMTP_PORT", "email", "smtp_port", "587")
+    token_b64 = get_setting("GOOGLE_TOKEN_JSON_BASE64")
 
-    if not sender or not app_password or not receiver:
+    if not sender or not receiver:
         missing = [
             name for name, value in [
                 ("SENDER_EMAIL", sender),
-                ("SENDER_APP_PASSWORD", app_password),
                 ("RECEIVER_EMAIL", receiver),
             ] if not value
         ]
         raise ValueError("Email settings missing: " + ", ".join(missing))
 
-    try:
-        smtp_port = int(smtp_port_value)
-    except (TypeError, ValueError):
-        raise ValueError("SMTP_PORT must be a valid number, normally 587.")
+    # On Render, provide the local token.json as GOOGLE_TOKEN_JSON_BASE64.
+    # For local development, token.json may be read from the project folder.
+    if token_b64:
+        try:
+            token_info = json.loads(base64.b64decode(token_b64).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("GOOGLE_TOKEN_JSON_BASE64 is not valid base64-encoded token.json.") from exc
+    elif os.path.exists("token.json"):
+        with open("token.json", "r", encoding="utf-8") as token_file:
+            token_info = json.load(token_file)
+    else:
+        raise ValueError(
+            "Gmail OAuth token is missing. Configure GOOGLE_TOKEN_JSON_BASE64 in Render."
+        )
 
-    logger.info(
-        "EMAIL CONFIG: sender configured=%s, receiver configured=%s, SMTP host=%s, port=%s",
-        bool(sender), bool(receiver), smtp_server, smtp_port
-    )
+    scopes = ["https://www.googleapis.com/auth/gmail.send"]
+    credentials = Credentials.from_authorized_user_info(token_info, scopes=scopes)
 
-    message = EmailMessage()
-    message["Subject"] = f"New NovaTech inquiry: {category}"
-    message["From"] = sender
-    message["To"] = receiver
-    message["Reply-To"] = customer_email
-    message.set_content(
+    if credentials.expired:
+        if not credentials.refresh_token:
+            raise ValueError("Gmail OAuth token has expired and has no refresh token. Re-authorize Gmail.")
+        credentials.refresh(Request())
+        logger.info("EMAIL GMAIL API: OAuth access token refreshed")
+
+    if not credentials.valid:
+        raise ValueError("Gmail OAuth credentials are not valid. Re-authorize Gmail.")
+
+    message = MIMEText(
         "A new customer inquiry has been submitted.\n\n"
         f"Date: {submitted_at}\n"
         f"Customer: {customer_name}\n"
         f"Customer email: {customer_email}\n"
         f"Category: {category}\n\n"
         "Issue description:\n"
-        f"{issue}\n"
+        f"{issue}\n",
+        "plain",
+        "utf-8",
     )
+    message["Subject"] = f"New NovaTech inquiry: {category}"
+    message["From"] = sender
+    message["To"] = receiver
+    message["Reply-To"] = customer_email
 
-    context = ssl.create_default_context()
-    logger.info("EMAIL SMTP: connecting to %s:%s", smtp_server, smtp_port)
+    service = build("gmail", "v1", credentials=credentials, cache_discovery=False)
+    raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
 
-    with smtplib.SMTP(smtp_server, smtp_port, timeout=25) as server:
-        server.ehlo()
-        logger.info("EMAIL SMTP: server greeting received")
-        server.starttls(context=context)
-        server.ehlo()
-        logger.info("EMAIL SMTP: TLS connection established")
-        server.login(sender, app_password)
-        logger.info("EMAIL SMTP: authentication successful")
-        refused = server.send_message(message)
+    logger.info("EMAIL GMAIL API: sending notification")
+    result = service.users().messages().send(
+        userId="me",
+        body={"raw": raw_message},
+    ).execute()
 
-        if refused:
-            # Do not log recipient addresses or message contents.
-            raise RuntimeError(
-                "SMTP server refused one or more recipients. "
-                f"Refusal response: {refused}"
-            )
+    if not result or not result.get("id"):
+        raise RuntimeError("Gmail API did not return a message ID.")
 
-        logger.info("EMAIL SMTP: server accepted the message for delivery")
+    logger.info("EMAIL GMAIL API: message accepted; message ID returned")
     logger.info("EMAIL FLOW: completed successfully")
-
 
 COMPANY_INFO = """
 You are NovaTech Electronics' customer support chatbot.
